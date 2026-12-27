@@ -1,4 +1,4 @@
-# 機場接送與桃小巴 LINE Bot 2.3.0 融合版
+# 機場接送與桃小巴 LINE Bot 2.4.0 融合版
 
 這是將現有程式、全台行政區、批次異動功能、維護修正與測試整合後的乾淨部署版本。
 
@@ -6,6 +6,7 @@
 
 - `index.js`：Bot 主程式
 - `regions.json`：全台 22 縣市、368 個鄉鎮市區離線資料
+- `road-index.js`、`roads.json`：官方路名的定期同步、辨識及離線快照
 - `package.json`、`package-lock.json`：套件與固定版本
 - `test.js`：核心、行政區與批次異動測試
 - `unsend.test.js`：LINE 收回後自動更新簡表測試
@@ -15,7 +16,7 @@
 - `README.md`：完整使用說明與所有指令
 - `TESTING-GUIDE.md`：本說明
 
-請將以上十一個檔案放在 GitHub 專案根目錄。不要上傳 `node_modules`，也不要把 Token、Secret、MongoDB 密碼寫進任何檔案。
+請將以上十三個檔案放在 GitHub 專案根目錄。不要上傳 `node_modules`，也不要把 Token、Secret、MongoDB 密碼寫進任何檔案。
 
 ## Render 必要環境變數
 
@@ -38,7 +39,7 @@ Render 設定：
 ```json
 {
   "status": "ok",
-  "version": "2.3.0-fused",
+  "version": "2.4.0-fused",
   "lineConfigured": true,
   "databaseReady": true,
   "testMode": true,
@@ -107,7 +108,7 @@ npm test
 npm audit --omit=dev
 ```
 
-正確結果應為 228 項測試全部通過、0 項失敗，安全掃描為 0 個已知漏洞。
+正確結果應為 232 項測試全部通過、0 項失敗。
 
 ## 重要行為
 
@@ -120,7 +121,8 @@ npm audit --omit=dev
 - 誤取消或誤拉回後，客服用新的 LINE 訊息重貼可恢復；LINE 舊事件重送不會覆蓋新版。
 - 一般舉牌訂單每筆扣100元；舉牌訂單或對原單的回覆只要包含「自接」兩字，即顯示為「舉牌*」且不扣款。
 - 簡表、群組診斷、月結及 Excel 均使用「業績＝結算價＋客收－舉牌服務扣款」。
-- 桃小巴支援 `1320-1520桃小巴` 與指定日期格式；每3小時業績2000元，時數與業績分開統計，且只出現在收到班次的群組。
+- 桃小巴支援班次起訖與小數時數；每班四捨五入後每 3 小時 2,000 元。
+- 自客單速記與引用原單補金額、同名行政區辨識均有測試。
 - 一次性歷史修復指令已退役，輸入後不會修改資料。
 - `TEST_MODE=true` 使用 Reply 回覆並停用排程 Push，適合訊息額度不足時測試。
 

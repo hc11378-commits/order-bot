@@ -135,9 +135,9 @@ test('桃小巴依開始時間併入簡表並分開顯示時數與業績', () =>
   });
   assert.ok(summary.indexOf('09:00') < summary.indexOf('13:20–15:20'));
   assert.match(summary, /桃小巴時數合計：2小時/);
-  assert.match(summary, /桃小巴業績合計：1333\.3/);
+  assert.match(summary, /桃小巴業績合計：1333\.33/);
   assert.match(summary, /機場接送業績合計：1000/);
-  assert.match(summary, /業績合計：2333\.3/);
+  assert.match(summary, /業績合計：2333\.33/);
 });
 
 test('沒有桃小巴班次的群組不顯示桃小巴欄位', () => {
@@ -252,4 +252,67 @@ test('同日起始時間的桃小巴班次重貼修正時數不會重複', async
     assert.match(summary, /桃小巴時數合計：9小時/);
     assert.match(summary, /桃小巴業績合計：6000/);
   });
+});
+
+test('桃小巴每班四捨五入，舊金額不覆蓋新費率，月結及 Excel 金額一致', async () => {
+  const a = bot.parseMinibusShift('12/29 桃小巴2.8小時');
+  const b = bot.parseMinibusShift('（桃小巴8.7小時）');
+  assert.equal(a.minibusHours, 3);
+  assert.equal(b.minibusHours, 9);
+  assert.equal(bot.parseMinibusShift('桃小巴2.4小時').minibusHours, 2);
+  assert.ok(bot.parseMinibusShift('0900-0900桃小巴').error);
+  const summary = bot.buildSummary('rounding', '12/29', { a, b });
+  assert.match(summary, /桃小巴時數合計：12小時/);
+  assert.match(summary, /桃小巴業績合計：8000/);
+  const records = [a, b].map(order => ({ ...order, groupId: 'rounding', date: '12/29',
+    serviceYear: 2026, cancelled: false, minibusPerformance: 1 }));
+  await withWebhook(createCollection(records), async () => {
+    const report = await bot.buildMonthlyReport('rounding', 12, 2026);
+    assert.match(report, /桃小巴時數：12小時/);
+    assert.match(report, /桃小巴業績：8000/);
+    const files = unzipSync(new Uint8Array(await bot.buildMonthlyWorkbook('rounding', 12, 2026)));
+    assert.match(strFromU8(files['xl/worksheets/sheet1.xml']), />8000</);
+    assert.match(strFromU8(files['xl/worksheets/sheet2.xml']), />6000</);
+  });
+});
+
+test('自客單按台灣日期登記，支援客收、結算價與全形括號', () => {
+  const now = new Date('2026-12-27T17:23:00Z');
+  const draft = bot.parseSelfCustomer('自客單', now);
+  assert.equal(draft.date, '2026/12/28');
+  assert.equal(draft.time, '01:23');
+  assert.equal(draft.price, null);
+  assert.equal(bot.parseSelfCustomer('自客單 結算價1000', now).price, 1000);
+  assert.deepEqual(bot.parseSelfCustomer('自客單 客收（１，０００）', now).remarks, ['客收1000']);
+  assert.equal(bot.parseSelfCustomer('自客單 12/29 09:00 客收1000', now).time, '09:00');
+  assert.ok(bot.parseSelfCustomer('自客單 13/99 09:00', now).error);
+});
+
+test('回覆原自客單可補金額，不新增趟數也不跨群組更新', async () => {
+  await withWebhook(createCollection(), async ({ post, records }) => {
+    assert.match(await post('自客單'), /自客單.*待確認金額/);
+    await post('客收1000', { groupId: 'other-group', quotedMessageId: 'message-1' });
+    assert.equal(records.length, 1);
+    assert.deepEqual(records[0].remarks, []);
+    assert.match(await post('客收（1000）', { quotedMessageId: 'message-1' }), /業績合計：1000/);
+    assert.match(await post('客收1200', { quotedMessageId: 'message-1' }), /業績合計：1200/);
+    assert.equal(records.length, 1);
+    assert.deepEqual(records[0].remarks, ['客收1200']);
+  });
+});
+
+test('三筆實際地址在接送訂單中辨識正確，缺少證據仍不猜縣市', () => {
+  const examples = [
+    ['接', '中山區劍潭里中山北路四段1號', '台北市中山區'],
+    ['接', '臺中市北區三民路三段125號', '台中市北區'],
+    ['送', '中山區恆安里雙城街1號', '台北市中山區'],
+  ];
+  for (const [type, address, expected] of examples) {
+    const [order] = bot.parseOrders([`九座${type}機`, 'ZZZ123456', '出發日期：12/29 14:00', '乘車人數：4',
+      `上車地點：${type === '送' ? address : '桃園機場'}`,
+      `下車地點：${type === '接' ? address : '桃園機場'}`, '結算價：1279.0'].join('\n'));
+    assert.equal(order.loc, expected);
+  }
+  assert.equal(bot.parseAddr('中山區雙城街1號'), '台北市中山區');
+  assert.equal(bot.parseAddr('中山區'), '縣市待確認：中山區');
 });

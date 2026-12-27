@@ -288,7 +288,7 @@ test('跨年度月結指令可指定年份、月份與 Excel', () => {
 
 test('內建指令說明涵蓋簡表、診斷、月結 Excel 與訂單異動', () => {
   const help = bot.buildCommandHelp();
-  assert.match(help, /版本 2\.3\.0-fused/);
+  assert.match(help, /版本 2\.4\.0-fused/);
   assert.match(help, /簡表 10\/27/);
   assert.match(help, /群組診斷/);
   assert.match(help, /月結 Excel/);
@@ -2082,7 +2082,7 @@ test('官方離線清單與原行政區資料涵蓋相同的368區', () => {
 test('大同區與大同鄉不再混淆，真正同名的信義區仍待確認', () => {
   assert.equal(bot.parseAddr('大同區承德路'),'台北市大同區');
   assert.equal(bot.parseAddr('大同鄉復興村'),'宜蘭縣大同鄉');
-  assert.equal(bot.parseAddr('信義區松仁路'),'縣市待確認：信義區');
+  assert.equal(bot.parseAddr('信義區松仁路'),'台北市信義區');
   assert.equal(bot.compactLocation('縣市待確認：大同區'),'台北大同');
   assert.equal(bot.compactLocation('縣市待確認：信義區'),'縣市待確認：信義區');
   assert.equal(bot.compactLocation('新北市板橋區→台南市新市區'),'新北板橋→台南新市');

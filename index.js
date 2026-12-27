@@ -16,10 +16,10 @@ const TEST_MODE = process.env.TEST_MODE?.trim().toLowerCase() === 'true';
 const UNSEND_AUTO_PUSH = process.env.UNSEND_AUTO_PUSH?.trim().toLowerCase() !== 'false';
 const IS_TEST_RUNTIME = process.env.NODE_ENV === 'test';
 const BUSINESS_TIME_ZONE = 'Asia/Taipei';
-const BOT_VERSION = '2.3.0-fused';
+const BOT_VERSION = '2.4.0-fused';
 const PLACARD_SERVICE_FEE = 100;
 const MINIBUS_PER_THREE_HOURS = 2000;
-const MINIBUS_PER_MINUTE = MINIBUS_PER_THREE_HOURS / (3 * 60);
+const { inferDistrict, refreshRoadIndex, indexedDistricts } = require('./road-index');
 
 if (!CHANNEL_SECRET || !CHANNEL_ACCESS_TOKEN) {
   throw new Error('缺少 LINE_CHANNEL_SECRET 或 LINE_CHANNEL_ACCESS_TOKEN 環境變數，請在 Render 後台設定');
@@ -53,7 +53,12 @@ async function connectMongo() {
     console.error('❌ MongoDB 連線失敗:', err.message);
   }
 }
-if (!IS_TEST_RUNTIME) connectMongo();
+if (!IS_TEST_RUNTIME) {
+  connectMongo();
+  const refresh = () => refreshRoadIndex().catch(error => console.warn('保留現有路名資料：', error.message));
+  refresh();
+  setInterval(refresh, 7 * 24 * 60 * 60 * 1000).unref();
+}
 
 // 寫入一筆訂單紀錄到 MongoDB（供月結統計使用）；失敗不影響當天簡表功能
 function anonymizeId(value) {
@@ -137,6 +142,8 @@ async function saveOrderToMongo(groupId, date, key, order, audit = {}) {
             (audit.eventTimestamp && cutoff && audit.eventTimestamp <= cutoff)) return 'suppressed';
         if (suppression.lineMessageId) supersededMessageIds.push(suppression.lineMessageId);
       }
+      if (order.isSelfCustomer && messageId && existing?.lineMessageId === messageId &&
+          !existing.cancelled && (existing.cashAmountEventAt || existing.settlementAmountEventAt)) return true;
       if (existing?.lineMessageId && existing.lineMessageId !== messageId) supersededMessageIds.push(existing.lineMessageId);
     }
     await ordersCollection.updateOne(
@@ -568,9 +575,10 @@ function getCity(addr) {
 }
 
 const OFFICIAL_REGIONS = require('./regions.json').cities;
+const districtNames = city => [...new Set([...(OFFICIAL_REGIONS[city] || []), ...indexedDistricts(city)])];
 
 function findRegionInCity(addr, city) {
-  const names = OFFICIAL_REGIONS[CITY_FULL_NAMES[city]] || [];
+  const names = districtNames(CITY_FULL_NAMES[city]);
   const matches = names.filter(name => addr.includes(name))
     .sort((a, b) => addr.indexOf(a) - addr.indexOf(b) || b.length - a.length);
   const name = matches[0];
@@ -600,11 +608,11 @@ function compactLocation(location) {
       if (!resolved || resolved.startsWith('縣市待確認：')) return text;
       text = resolved;
     }
-    for (const [city, names] of Object.entries(OFFICIAL_REGIONS)) {
+    for (const city of Object.keys(OFFICIAL_REGIONS)) {
       if (!text.startsWith(city)) continue;
       const rest = text.slice(city.length);
       if (!rest) return city.slice(0, -1);
-      const name = names.find(name => name === rest);
+      const name = districtNames(city).find(name => name === rest);
       if (name) return city.slice(0, -1) + name.slice(0, -1);
     }
     return text;
@@ -612,6 +620,8 @@ function compactLocation(location) {
 }
 
 function formatOrderLocation(order) {
+  if (order.isSelfCustomer && !order.type) return '自客單（地點／方向待補）';
+  if (order.isSelfCustomer && !order.loc) return `${order.type}機（地點待補）`;
   const location = compactLocation(order.loc || '?');
   return order.type === 'transfer' ? `交通趟，${location}` : `${order.type === '接' ? '接' : '送'}${location}`;
 }
@@ -649,13 +659,18 @@ function parseDispatchAction(rawText) {
 }
 
 function parseAddr(addr) {
-  if (!addr || addr.match(/^桃園機場|^桃機|^機場|^松山機場/i)) return null;
-  const normalized = addr.replace(/臺/g, '台');
-  let cityMatch = getCityMatch(normalized);
+  if (!addr) return null;
+  const normalized = addr.normalize('NFKC').replace(/臺/g, '台').replace(/\s+/g, '').replace(/^(?:台灣|中華民國)/, '');
+  if (/^桃園機場|^桃機|^機場|^松山機場/.test(normalized)) return null;
+  let cityMatch = Object.keys(CITY_ALIASES).sort((a,b) => b.length - a.length)
+    .filter(alias => normalized.startsWith(alias))
+    .find(alias => /[市縣]$/.test(alias) || findRegionInCity(normalized.slice(alias.length), CITY_ALIASES[alias])?.region
+      || normalized === alias);
+  cityMatch = cityMatch ? { city: CITY_ALIASES[cityMatch], alias: cityMatch } : null;
   if (!cityMatch) {
     for (const prefix of ['新竹', '嘉義']) {
-      if (!normalized.includes(prefix)) continue;
-      const rest = normalized.slice(normalized.indexOf(prefix) + prefix.length);
+      if (!normalized.startsWith(prefix)) continue;
+      const rest = normalized.slice(prefix.length);
       const candidates = [prefix + '市', prefix + '縣'].filter(city => findRegionInCity(rest, city));
       if (candidates.length === 1) { cityMatch = { city: candidates[0], alias: prefix }; break; }
     }
@@ -664,16 +679,21 @@ function parseAddr(addr) {
     const { city, alias } = cityMatch;
     // 先移除縣市名稱再找行政區，避免「桃園市蘆竹區」把前面的桃園市
     // 誤當成「桃園區」，同理也適用苗栗縣苗栗市等同名情況。
-    const regionText = normalized.replace(alias, '');
+    const regionText = normalized.slice(alias.length);
     const matched = findRegionInCity(regionText, city);
     return matched
       ? `${CITY_FULL_NAMES[city]}${matched.region}${matched.suffix}`
-      : CITY_FULL_NAMES[city];
+      : inferDistrict(regionText, districtNames(CITY_FULL_NAMES[city]).map(name => CITY_FULL_NAMES[city] + name))
+        || CITY_FULL_NAMES[city];
   }
 
   const inferred = findRegionWithoutCity(normalized);
-  if (!inferred) return null;
-  if (!inferred.city) return `縣市待確認：${inferred.region}${inferred.suffix}`;
+  if (!inferred) return inferDistrict(normalized);
+  if (!inferred.city) {
+    const district = inferred.region + inferred.suffix;
+    const candidates = Object.keys(OFFICIAL_REGIONS).filter(city => districtNames(city).includes(district)).map(city => city + district);
+    return inferDistrict(normalized.slice(normalized.indexOf(district) + district.length), candidates) || `縣市待確認：${district}`;
+  }
   return `${CITY_FULL_NAMES[inferred.city]}${inferred.region}${inferred.suffix}`;
 }
 
@@ -754,10 +774,15 @@ function extractDate(block) {
   return m ? m[1] : null;
 }
 
+function extractAmount(text, label) {
+  const match = String(text).normalize('NFKC').match(new RegExp(label + '[ \\t:]*[(]?[ \\t]*(?:NT[ \\t]*\\$|\\$)?[ \\t]*(\\d+(?:,\\d{3})*(?:\\.\\d+)?)(?![\\d,.])', 'i'));
+  if (!match) return null;
+  const amount = Number(match[1].replace(/,/g, ''));
+  return Number.isFinite(amount) ? amount : null;
+}
+
 function extractPrice(block) {
-  const m = block.match(/結(?:算|單)價[：:\s]*([\d,]+\.?\d*)/);
-  if (!m) return null;
-  return parseFloat(m[1].replace(/,/g, ''));
+  return extractAmount(block, '結(?:算|單)價');
 }
 
 function extractType(block) {
@@ -793,8 +818,8 @@ function extractLocation(block, type) {
 
 function detectRemarks(block) {
   const found = [];
-  const kesuM = block.match(/客收[：:]?\s*([\d,]+(?:\.\d+)?)/);
-  if (kesuM) found.push('客收' + kesuM[1].replace(/,/g, ''));
+  const cash = extractAmount(block, '客收');
+  if (cash !== null) found.push('客收' + cash);
   // 只讀取「其他備註」同一行；空白備註不可跨行把聯絡人或電話讀進來。
   const rLine = block.match(/其他備註[：:][ \t]*([^\r\n]*)/);
   if (rLine) {
@@ -989,12 +1014,7 @@ function extractTimeV2(block) {
 }
 
 function extractPriceV2(block) {
-  const p1 = extractPrice(block);
-  if (p1 !== null) return p1;
-  // 結算價 ：1800$ 這種格式
-  const m = block.match(/結(?:算|單)價[：:\s]*([\d,]+\.?\d*)\s*\$?/);
-  if (m) return parseFloat(m[1].replace(/,/g,''));
-  return null;
+  return extractPrice(block);
 }
 
 function normalizeOrderText(text) {
@@ -1035,9 +1055,42 @@ function parseOrders(text) {
     const remarks = detectRemarks(b);
     const date = extractDate(b);
     const customerKey = extractCustomerKey(b, date, type);
-    results.push({ orderId, time, pax, price, loc, type, remarks, date, customerKey });
+    results.push(applyDerivedOrderFlags({ orderId, time, pax, price, loc, type, remarks, date, customerKey,
+      ...(/自客單/.test(b) ? { isSelfCustomer: true } : {}) }, b));
   });
-  return results.map(order => applyDerivedOrderFlags(order, text));
+  return results;
+}
+
+function isSelfCustomerMessage(text) {
+  return /^[\s"'“”「」【】]*自客單(?=$|[\s:：，,（）()「」【】"'“”\d]|客收|結算價|結單價|接機|送機)/.test(text);
+}
+
+function parseSelfCustomer(text, now = new Date()) {
+  text = normalizeOrderText(text).normalize('NFKC');
+  if (!isSelfCustomerMessage(text)) return null;
+  const tail = text.replace(/^[^自]*自客單[ \t:：]*/, '');
+  const date = tail.match(/出發日期[ \t]*:[ \t]*(\d{1,4}[-/]\d{1,2}(?:[-/]\d{1,2})?)/)?.[1] ||
+    tail.match(/^\s*(\d{1,4}[-/]\d{1,2}(?:[-/]\d{1,2})?)(?=\s|$)/)?.[1];
+  if ((/出發日期[ \t]*:/.test(tail) && !date) || (date && !normalizeDate(date))) return { error: true };
+  const rawTime = extractTimeV2(text) || tail.match(/(?:^|\s)(\d{1,2}:\d{2})(?=\s|$)/)?.[1];
+  const parsed = rawTime ? parseClockValue(rawTime) : null;
+  if (rawTime && !parsed) return { error: true };
+  const local = getBusinessDateParts(now);
+  const type = /接機|送機|(?:上車地點|下車地點)\s*:[^\n]*(?:機場|桃機)/.test(tail) ? extractType(tail) : '';
+  const effectiveDate = date || `${local.year}/${local.month}/${local.day}`;
+  return applyDerivedOrderFlags({
+    isSelfCustomer: true,
+    orderId: extractOrderId(tail),
+    date: effectiveDate,
+    time: parsed?.time || `${String(local.hour).padStart(2, '0')}:${String(local.minute).padStart(2, '0')}`,
+    timeIsMessageTime: !parsed,
+    pax: tail.match(/乘車人數\s*:\s*(\d+)/)?.[1] || null,
+    price: extractPrice(tail),
+    remarks: detectRemarks(tail),
+    type,
+    loc: type ? extractLocation(tail, type) : '',
+    customerKey: type ? extractCustomerKey(tail, effectiveDate, type) : null,
+  }, tail);
 }
 
 // 訂單文字同時包含「舉牌」與「自接」時，直接視為司機自接。
@@ -1062,6 +1115,18 @@ function parseClockValue(raw) {
 function parseMinibusShift(text) {
   const normalized = String(text).normalize('NFKC').trim().replace(/[ \t]+/g, ' ');
   if (!normalized.includes('桃小巴')) return null;
+  const hoursOnly = normalized.match(/^[ (]*(?:(\d{1,2}\/\d{1,2})\s+)?桃小巴\s*(\d{1,2}(?:\.\d{1,3})?)\s*小時[ )]*$/);
+  if (hoursOnly) {
+    const date = hoursOnly[1] ? normalizeDate(hoursOnly[1]) : null;
+    const durationMinutes = Number(hoursOnly[2]) * 60;
+    if ((hoursOnly[1] && !date) || durationMinutes <= 0 || durationMinutes > 1440)
+      return { error: '桃小巴日期或工時無效，沒有儲存任何資料。' };
+    return { isMinibus: true, date, time: '', durationMinutes,
+      minibusHours: Math.round(durationMinutes / 60),
+      minibusPerformance: minibusPay(durationMinutes),
+      minibusLabel: '桃小巴', key: `minibus|hours|${durationMinutes}` };
+  }
+  if (/出發日期|上車地點|下車地點/.test(normalized)) return null;
   const match = normalized.match(/^(?:(\d{1,2}\/\d{1,2})\s*)?(\d{1,2}:?\d{2})\s*[-~～—–至]\s*(\d{1,2}:?\d{2})\s*(桃小巴.*)$/);
   if (!match) return { error: '桃小巴格式無法辨識，請使用例如「1320-1520 桃小巴」或「11/8 0610-1410 桃小巴桃園區 一車」。' };
   const date = match[1] ? normalizeDate(match[1]) : null;
@@ -1069,16 +1134,16 @@ function parseMinibusShift(text) {
   const end = parseClockValue(match[3]);
   if ((match[1] && !date) || !start || !end) return { error: '桃小巴日期或時間無效，沒有儲存任何資料。' };
   let durationMinutes = end.hour * 60 + end.minute - (start.hour * 60 + start.minute);
-  if (durationMinutes <= 0) durationMinutes += 24 * 60;
+  if (durationMinutes < 0) durationMinutes += 24 * 60;
   if (durationMinutes <= 0 || durationMinutes > 24 * 60) return { error: '桃小巴工時必須大於0且不可超過24小時。' };
-  const performance = Math.round(durationMinutes * MINIBUS_PER_MINUTE * 100) / 100;
+  const performance = minibusPay(durationMinutes);
   return {
     isMinibus: true,
     date,
     time: start.time,
     endTime: end.time,
     durationMinutes,
-    minibusHours: durationMinutes / 60,
+    minibusHours: Math.round(durationMinutes / 60),
     minibusPerformance: performance,
     minibusLabel: match[4].trim(),
     key: `minibus|${start.time}`,
@@ -1102,8 +1167,8 @@ function parsePlaceholder(text) {
     key: `placeholder|${time}|${type}`, display: `補${minute ? time : String(hour).padStart(2, '0')}${type}` };
 }
 
-function toMin(t) { const [h,m]=t.split(':').map(Number); return h*60+m; }
-function fmtP(p) { return p%1===0 ? String(p) : p.toFixed(1); }
+function toMin(t) { if (!t) return 1440; const [h,m]=t.split(':').map(Number); return h*60+m; }
+function fmtP(p) { return String(Number(p.toFixed(2))); }
 
 function getCustomerCollectionTotal(order) {
   return (order?.remarks || []).reduce((sum, remark) => {
@@ -1125,15 +1190,20 @@ function getPlacardDeduction(order) {
 }
 
 function getMinibusPerformance(order) {
-  if (!order?.isMinibus) return 0;
-  if (typeof order.minibusPerformance === 'number') return order.minibusPerformance;
-  return Math.round((Number(order.durationMinutes) || 0) * MINIBUS_PER_MINUTE * 100) / 100;
+  return order?.isMinibus ? minibusPay(Number(order.durationMinutes) || 0) : 0;
 }
 
-function formatHoursFromMinutes(minutes) {
-  const hours = Number(minutes || 0) / 60;
-  return `${fmtP(Math.round(hours * 100) / 100)}小時`;
+function minibusPay(minutes) {
+  return Math.round(Math.round(minutes / 60) * MINIBUS_PER_THREE_HOURS / 3 * 100) / 100;
 }
+
+const billableMinibusMinutes = order => Math.round((Number(order.durationMinutes) || 0) / 60) * 60;
+
+function formatHoursFromMinutes(minutes) {
+  return `${Math.round(Number(minutes || 0) / 60)}小時`;
+}
+
+const minibusTime = order => order.time ? `${order.time}–${order.endTime}` : '未指定時段';
 
 // 簡表與會計報表只顯示會影響現場作業或金額的標準欄位。
 // 禁煙提醒、LINE ID、姓名、電話及其他自由文字不放進簡表，避免畫面雜亂與個資外露。
@@ -1167,7 +1237,7 @@ function buildSummary(groupId, date, orders, options = {}) {
   const otherCount = {};
   active.forEach(o => {
     if (o.isMinibus) {
-      minibusMinutesTotal += Number(o.durationMinutes) || 0;
+      minibusMinutesTotal += billableMinibusMinutes(o);
       minibusPerformanceTotal += getMinibusPerformance(o);
       return;
     }
@@ -1197,7 +1267,7 @@ function buildSummary(groupId, date, orders, options = {}) {
       return;
     }
     if (o.isMinibus) {
-      lines.push(`${i+1}。${o.time}–${o.endTime}，${o.minibusLabel || '桃小巴'}，${formatHoursFromMinutes(o.durationMinutes)}，業績${fmtP(getMinibusPerformance(o))}`);
+      lines.push(`${i+1}。${minibusTime(o)}，${o.minibusLabel || '桃小巴'}，${formatHoursFromMinutes(o.durationMinutes)}，業績${fmtP(getMinibusPerformance(o))}`);
       return;
     }
 
@@ -1213,6 +1283,10 @@ function buildSummary(groupId, date, orders, options = {}) {
     const rStr = visibleRemarks.length ? visibleRemarks.join('、')+'，' : '';
 
     const locStr = formatOrderLocation(o);
+    if (o.isSelfCustomer) {
+      lines.push(`${i+1}。${o.time}${o.timeIsMessageTime ? '（登記時間）' : ''}，${o.type ? '自客單，' : ''}${locStr}，${rStr}${o.pax ?? '人數待補'}${o.pax ? '人' : ''}，${priceStr}`);
+      return;
+    }
 
     lines.push(`${i+1}。${o.time}，${locStr}，${rStr}${o.pax}${typeof o.pax === 'string' && o.pax.includes('人') ? '' : '人'}，${priceStr}`);
   });
@@ -1224,7 +1298,7 @@ function buildSummary(groupId, date, orders, options = {}) {
   if (placardDeductionTotal > 0) {
     lines.push(`舉牌服務扣款：${fmtP(placardDeductionTotal)}（${placardDeductionCount}筆）`);
   }
-  if (minibusMinutesTotal > 0) {
+  if (active.some(order => order.isMinibus)) {
     lines.push(`機場接送業績合計：${fmtP(airportPerformanceTotal)}${pendingSuffix}`);
     lines.push(`桃小巴時數合計：${formatHoursFromMinutes(minibusMinutesTotal)}`);
     lines.push(`桃小巴業績合計：${fmtP(minibusPerformanceTotal)}`);
@@ -1380,7 +1454,9 @@ function buildCommandHelp() {
     '【補單】', '補04接／補12送／補0430送／0430補接', '11/7 22補：指定日期補單',
     '正式訂單補入同一時間與方向後，補單會自動被取代', '',
     '【桃小巴】', '1320-1520桃小巴', '11/8 0610-1410 桃小巴桃園區 一車',
-    '每3小時業績2000元；只在收到桃小巴班次的群組顯示', '',
+    '桃小巴2.8小時：也可直接登記時數。每筆時數四捨五入；每3小時業績2000元', '',
+    '【自客單】', '自客單／自客單 客收1000／自客單 結算價1000',
+    '分開補金額時，請回覆原自客單，再輸入「客收1000」或「結算價1000」', '',
     '直接貼完整訂單不需要另外輸入指令。所有查詢與異動只作用於目前群組。',
   ].join('\n');
 }
@@ -1857,15 +1933,51 @@ app.post('/webhook', async (req, res) => {
       /聯絡人/, /(?:^|\n)\s*(?:電話|手機)[：:]/,
       /客收\s*[：:]?\s*[\d,]+/, /結(?:算|單)價\s*[：:]?\s*[\d,]+/,
     ].filter(pattern => pattern.test(text)).length;
-    const looksLikeOrder =
+    const amountText = text.normalize('NFKC');
+    const amountOnly = /^(?:客收|結(?:算|單)價)[ \t:]*[(]?[ \t]*(?:(?:NT)?\$[ \t]*)?\d+(?:,\d{3})*(?:\.\d+)?[ \t]*(?:元|\$)?[)]?[ \t]*$/i.test(amountText);
+    if (amountOnly) {
+      if (!event.message.quotedMessageId || !ordersCollection) {
+        await replyMessage(event.replyToken, '請回覆原自客單補金額，或輸入「自客單 客收1000」登記新單。');
+        continue;
+      }
+      const filter = { groupId: sourceId, lineMessageId: String(event.message.quotedMessageId), isSelfCustomer: true, cancelled: false };
+      const matches = dedupeOrderRecords(await ordersCollection.find(filter).toArray());
+      if (matches.length !== 1) {
+        await replyMessage(event.replyToken, '找不到唯一一筆有效的原自客單，未更新金額。');
+        continue;
+      }
+      const original = matches[0];
+      const cash = extractAmount(amountText, '客收');
+      const settlement = extractPrice(amountText);
+      const field = cash === null ? 'settlementAmountEventAt' : 'cashAmountEventAt';
+      if (auditContext.eventTimestamp && original[field] > auditContext.eventTimestamp) continue;
+      const changes = cash === null ? { price: settlement } : {
+        remarks: [...(original.remarks || []).filter(remark => !/^客收\s*\d/.test(remark)), '客收' + cash],
+      };
+      const update = await ordersCollection.updateOne({ ...filter, key: original.key,
+        date: original.date, serviceYear: original.serviceYear }, { $set: {
+        ...changes, [field]: auditContext.eventTimestamp || Date.now(), updatedAt: new Date(),
+      } });
+      if (update?.acknowledged === false || update?.matchedCount === 0) {
+        await replyMessage(event.replyToken, '自客單金額更新未成功，請確認原單仍有效。');
+        continue;
+      }
+      setChanged(sourceId, original.date);
+      await replyMessage(event.replyToken, await buildRequestedSummary(sourceId, `${original.serviceYear}/${original.date}`));
+      continue;
+    }
+
+    const selfCustomer = isSelfCustomerMessage(text)
+      ? parseSelfCustomer(text, auditContext.eventTimestamp ? new Date(auditContext.eventTimestamp) : new Date()) : null;
+    const looksLikeOrder = selfCustomer ||
       (coreOrderFieldCount >= 4 && /出發日期|上車地點|下車地點/.test(text)) || // 一般訂單、無標題自客單、格式不完整的疑似訂單
       (text.match(/用車日期/) && text.match(/搭車地區/)) ||  // 外車格式二
       (text.match(/時間[：:]/) && text.match(/貴賓[：:]/)) || // 外車格式三
       (text.includes('\t') && text.split('\t').length >= 15); // 外車格式四五
 
     if (looksLikeOrder) {
-      const newOrders = parseOrders(text);
-      if (!newOrders.length || newOrders.some(order => !normalizeDate(order.date))) {
+      const newOrders = selfCustomer ? [selfCustomer] : parseOrders(text);
+      if (!newOrders.length || newOrders.some(order => order.error || !normalizeDate(order.date))) {
         await replyMessage(event.replyToken, '訂單格式無法完整辨識，沒有儲存任何資料。請檢查日期、時間及上下車地點；只有客收也可以儲存。');
         continue;
       }
@@ -2110,14 +2222,14 @@ async function buildGroupDiagnostic(groupId, auditContext = {}, now = new Date()
     );
     const placardDeductionTotal = activeOrders.reduce((sum, record) => sum + getPlacardDeduction(record), 0);
     const airportPerformanceTotal = settlementTotal + customerCollectionTotal - placardDeductionTotal;
-    const minibusMinutesTotal = minibusOrders.reduce((sum, record) => sum + (Number(record.durationMinutes) || 0), 0);
+    const minibusMinutesTotal = minibusOrders.reduce((sum, record) => sum + billableMinibusMinutes(record), 0);
     const minibusPerformanceTotal = minibusOrders.reduce((sum, record) => sum + getMinibusPerformance(record), 0);
     const performanceTotal = airportPerformanceTotal + minibusPerformanceTotal;
     const senderKeys = new Set(records.map(record => record.senderKey || '舊資料').filter(Boolean));
     const displayOrders = [...reportableOrders].sort((a, b) => toMin(a.time || '00:00') - toMin(b.time || '00:00'));
     const orderLines = displayOrders.slice(0, 25).map((record, index) => {
       if (record.isMinibus) {
-        return `${index + 1}。${record.time}–${record.endTime}，${record.minibusLabel || '桃小巴'}，${formatHoursFromMinutes(record.durationMinutes)}，業績${fmtP(getMinibusPerformance(record))}`;
+        return `${index + 1}。${minibusTime(record)}，${record.minibusLabel || '桃小巴'}，${formatHoursFromMinutes(record.durationMinutes)}，業績${fmtP(getMinibusPerformance(record))}`;
       }
       const location = formatOrderLocation(record);
       const price = typeof record.price === 'number'
@@ -2656,7 +2768,7 @@ async function buildMonthlyReport(groupId, month, year = getBusinessDateParts().
     if (!dailyStats[o.date]) {
       dailyStats[o.date] = { count: 0, settlement: 0, customerCollection: 0, placardDeduction: 0, minibusMinutes: 0, minibusPerformance: 0, pending: 0 };
     }
-    const minutes = Number(o.durationMinutes) || 0;
+    const minutes = billableMinibusMinutes(o);
     const performance = getMinibusPerformance(o);
     minibusMinutesTotal += minutes;
     minibusPerformanceTotal += performance;
@@ -2833,7 +2945,7 @@ async function buildMonthlyWorkbook(groupId, month, year = getBusinessDateParts(
       minibusMinutes: 0, minibusPerformance: 0, pending: 0,
     };
     if (order.isMinibus) {
-      const minutes = Number(order.durationMinutes) || 0;
+      const minutes = billableMinibusMinutes(order);
       const minibusPerformance = getMinibusPerformance(order);
       minibusMinutesTotal += minutes;
       minibusPerformanceTotal += minibusPerformance;
@@ -2892,7 +3004,7 @@ async function buildMonthlyWorkbook(groupId, month, year = getBusinessDateParts(
       if (order.isMinibus) {
         return [
           order.date || '', order.time || '', order.endTime || '', '桃小巴', '', order.minibusLabel || '桃小巴', '', '', '', '', '',
-          (Number(order.durationMinutes) || 0) / 60, getMinibusPerformance(order), '',
+          billableMinibusMinutes(order) / 60, getMinibusPerformance(order), '',
         ];
       }
       const settlement = typeof order.price === 'number' ? order.price : 0;
@@ -3034,6 +3146,7 @@ module.exports = {
   parseAddr,
   parseAddrNoDefault,
   parseOrders,
+  parseSelfCustomer,
   parsePlaceholder,
   parseMinibusShift,
   parseTransferOrder,
