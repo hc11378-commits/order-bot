@@ -10,14 +10,15 @@ const crypto=require('node:crypto');
 const axios=require('axios');
 const bot=require('./index');
 let sequence=0;
-async function scenario(fn,{multi=false,last=false}={}){
+async function scenario(fn,{multi=false,last=false,minibus=false}={}){
  const groupId='unsend-auto-'+(++sequence);
- const base={groupId,serviceYear:2026,date:'11/3',lineMessageId:'old-message',key:'ORDER001',orderId:'ORDER001',time:'09:00',type:'接',loc:'新北市板橋區',pax:1,price:700,remarks:[],cancelled:false};
+ const base={groupId,serviceYear:2026,date:'11/3',lineMessageId:'old-message',key:'ORDER001',orderId:'ORDER001',time:'09:00',type:'接',loc:'新北市板橋區',pax:1,price:700,remarks:[],cancelled:false,
+  ...(minibus ? { ...bot.parseMinibusShift('11/3 0600-2015 桃小巴蘆竹區 二車'), orderId: undefined, price: undefined } : {})};
  const records=[{...base},{...base,groupId:'another-group'}];
  if(!last)records.push({...base,key:'ORDER002',orderId:'ORDER002',lineMessageId:'keep-message',time:'10:00',price:800});
  if(multi)records.push({...base,key:'ORDER003',orderId:'ORDER003',date:'11/4'});
  let failWrite=false,failRead=false,failPush=false,failAck=false,conflict=false;
- const matches=(r,q)=>Object.entries(q).every(([k,v])=>r[k]===v);
+ const matches=(r,q)=>Object.entries(q).every(([k,v])=>v?.$regex ? v.$regex.test(r[k]) : r[k]===v);
  bot.__setOrdersCollectionForTests({
   find(q){if(failRead&&q.lineMessageId===undefined)throw Error('read failed');return {sort(){return this;},async toArray(){return structuredClone(records.filter(r=>matches(r,q)));}};},
   async updateMany(q,u){if(failWrite||failAck&&u.$set.unsendNotificationPending===false)throw Error('write failed');const found=records.filter(r=>matches(r,q));found.forEach(r=>Object.assign(r,u.$set));return {matchedCount:found.length,acknowledged:true};},
@@ -43,6 +44,21 @@ test('TEST_MODE 收回後立即 Push 最新簡表，不需手動查詢或 replyT
  assert.equal(await post(),200);assert.equal(pushes.length,1);
 }));
 test('最後一筆收回也自動發送零筆簡表',()=>scenario(async({post,pushes})=>{assert.equal(await post(),200);assert.match(pushes[0].text,/目前無有效訂單/);assert.match(pushes[0].text,/業績合計：0/);},{last:true}));
+test('LINE 收回桃小巴派班後，簡表與月結移除時數及業績，不影響其他群組',()=>scenario(async({post,pushes,records,groupId})=>{
+ const before=await bot.buildMonthlyReport(groupId,11,2026);
+ assert.match(before,/桃小巴時數：15小時/);
+ assert.match(before,/桃小巴業績：10000/);
+ assert.equal(await post(),200);
+ assert.equal(await post(),200);
+ assert.equal(pushes.length,1);
+ assert.match(pushes[0].text,/業績合計：0/);
+ assert.doesNotMatch(pushes[0].text,/桃小巴/);
+ assert.equal(records[0].cancelled,true);
+ assert.equal(records[1].cancelled,false);
+ assert.match(await bot.buildMonthlyReport(groupId,11,2026),/尚無有效訂單/);
+ assert.equal(await bot.buildMonthlyWorkbook(groupId,11,2026),null);
+ assert.match(await bot.buildMonthlyReport('another-group',11,2026),/桃小巴業績：10000/);
+},{last:true,minibus:true}));
 test('一則訊息多日期全部更新',()=>scenario(async({post,pushes})=>{assert.equal(await post(),200);assert.equal(pushes.length,2);assert.match(pushes[1].text,/11\/4（更新）/);},{multi:true}));
 test('資料庫取消失敗回傳500，重送後正常處理',()=>scenario(async({post,pushes,records,setFailure})=>{
  setFailure({failWrite:true});assert.equal(await post(),500);assert.equal(pushes.length,0);assert.equal(records[0].cancelled,false);

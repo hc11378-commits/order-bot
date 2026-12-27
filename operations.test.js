@@ -254,12 +254,14 @@ test('同日起始時間的桃小巴班次重貼修正時數不會重複', async
   });
 });
 
-test('桃小巴每班四捨五入，舊金額不覆蓋新費率，月結及 Excel 金額一致', async () => {
+test('桃小巴每班無條件進位，舊金額不覆蓋新費率，月結及 Excel 金額一致', async () => {
   const a = bot.parseMinibusShift('12/29 桃小巴2.8小時');
   const b = bot.parseMinibusShift('（桃小巴8.7小時）');
   assert.equal(a.minibusHours, 3);
   assert.equal(b.minibusHours, 9);
-  assert.equal(bot.parseMinibusShift('桃小巴2.4小時').minibusHours, 2);
+  assert.equal(bot.parseMinibusShift('桃小巴2.4小時').minibusHours, 3);
+  assert.equal(bot.parseMinibusShift('桃小巴3.001小時').minibusHours, 4);
+  assert.equal(bot.parseMinibusShift('0600-2000桃小巴').minibusHours, 14);
   assert.ok(bot.parseMinibusShift('0900-0900桃小巴').error);
   const summary = bot.buildSummary('rounding', '12/29', { a, b });
   assert.match(summary, /桃小巴時數合計：12小時/);
@@ -273,6 +275,24 @@ test('桃小巴每班四捨五入，舊金額不覆蓋新費率，月結及 Exce
     const files = unzipSync(new Uint8Array(await bot.buildMonthlyWorkbook('rounding', 12, 2026)));
     assert.match(strFromU8(files['xl/worksheets/sheet1.xml']), />8000</);
     assert.match(strFromU8(files['xl/worksheets/sheet2.xml']), />6000</);
+  });
+});
+
+test('12/28 桃小巴蘆竹二車 06:00–20:15 顯示 15 小時、業績 10000', async () => {
+  await withWebhook(createCollection(), async ({ post, records }) => {
+    const summary = await post('12/28\n0600-2015 桃小巴蘆竹區 二車。');
+    assert.match(summary, /12\/28（更新）/);
+    assert.match(summary, /06:00–20:15，桃小巴蘆竹區 二車。，15小時，業績10000/);
+    assert.match(summary, /桃小巴時數合計：15小時/);
+    assert.match(summary, /桃小巴業績合計：10000/);
+    assert.equal(records[0].durationMinutes, 855);
+    const first = records[0];
+    await bot.handleLineUnsend(first.groupId, first.lineMessageId);
+    assert.equal(await bot.saveOrderToMongo(first.groupId, '12/29', first.key,
+      { ...first, date: '12/29' }, { messageId: first.lineMessageId }), 'suppressed');
+    const next = await post('12/29 0600-2015 桃小巴蘆竹區 二車');
+    assert.match(next, /桃小巴時數合計：15小時/);
+    assert.equal(records.filter(record => !record.cancelled).length, 1);
   });
 });
 

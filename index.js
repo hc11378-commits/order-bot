@@ -16,7 +16,7 @@ const TEST_MODE = process.env.TEST_MODE?.trim().toLowerCase() === 'true';
 const UNSEND_AUTO_PUSH = process.env.UNSEND_AUTO_PUSH?.trim().toLowerCase() !== 'false';
 const IS_TEST_RUNTIME = process.env.NODE_ENV === 'test';
 const BUSINESS_TIME_ZONE = 'Asia/Taipei';
-const BOT_VERSION = '2.4.0-fused';
+const BOT_VERSION = '2.4.1-fused';
 const PLACARD_SERVICE_FEE = 100;
 const MINIBUS_PER_THREE_HOURS = 2000;
 const { inferDistrict, refreshRoadIndex, indexedDistricts } = require('./road-index');
@@ -131,8 +131,14 @@ async function saveOrderToMongo(groupId, date, key, order, audit = {}) {
     const messageId = String(audit.messageId || order.lineMessageId || '');
     let supersededMessageIds = [];
     if (typeof ordersCollection.findOne === 'function') {
+      // 無日期的班次重送時，最近服務日可能已改變；已收回的原訊息仍不能復活。
+      if (order.isMinibus && messageId && await ordersCollection.findOne({
+        groupId, lineMessageId: messageId, cancelled: true, preventReactivation: true,
+      })) return 'suppressed';
       const existing = await ordersCollection.findOne({ groupId, key, serviceYear, date: canonicalDate });
-      const suppression = await ordersCollection.findOne({ groupId, key, cancelled: true, preventReactivation: true });
+      const suppression = await ordersCollection.findOne({ groupId, key,
+        ...(order.isMinibus ? { serviceYear, date: canonicalDate } : {}),
+        cancelled: true, preventReactivation: true });
       supersededMessageIds = [...new Set(existing?.supersededMessageIds || [])];
       if (messageId && supersededMessageIds.includes(messageId)) return 'suppressed';
       if (audit.eventTimestamp && existing?.lastEventTimestamp && audit.eventTimestamp < existing.lastEventTimestamp) return 'suppressed';
@@ -352,7 +358,7 @@ async function refreshDateOrdersFromMongo(groupId, date, serviceYear = getBusine
   }
 }
 
-// LINE 「收回訊息」會傳送 unsend 事件。依群組與原訊息 ID 精準取消，
+// 機場訂單與桃小巴班次共用 LINE 收回流程：依群組與原訊息 ID 精準取消，
 // 不使用日期或內容猜測，避免影響其他司機群組。
 async function handleLineUnsend(groupId, messageId) {
   if (!groupId || !messageId) return [];
@@ -1113,7 +1119,10 @@ function parseClockValue(raw) {
 }
 
 function parseMinibusShift(text) {
-  const normalized = String(text).normalize('NFKC').trim().replace(/[ \t]+/g, ' ');
+  const normalized = String(text).normalize('NFKC').trim()
+    .replace(/^(\d{1,2}\/\d{1,2})[ \t]*:\s*(?=\d|桃小巴)/, '$1 ')
+    .replace(/^(\d{1,2}\/\d{1,2})[ \t]*\r?\n[ \t]*/, '$1 ')
+    .replace(/[ \t]+/g, ' ');
   if (!normalized.includes('桃小巴')) return null;
   const hoursOnly = normalized.match(/^[ (]*(?:(\d{1,2}\/\d{1,2})\s+)?桃小巴\s*(\d{1,2}(?:\.\d{1,3})?)\s*小時[ )]*$/);
   if (hoursOnly) {
@@ -1122,7 +1131,7 @@ function parseMinibusShift(text) {
     if ((hoursOnly[1] && !date) || durationMinutes <= 0 || durationMinutes > 1440)
       return { error: '桃小巴日期或工時無效，沒有儲存任何資料。' };
     return { isMinibus: true, date, time: '', durationMinutes,
-      minibusHours: Math.round(durationMinutes / 60),
+      minibusHours: billableMinibusHours(durationMinutes),
       minibusPerformance: minibusPay(durationMinutes),
       minibusLabel: '桃小巴', key: `minibus|hours|${durationMinutes}` };
   }
@@ -1143,7 +1152,7 @@ function parseMinibusShift(text) {
     time: start.time,
     endTime: end.time,
     durationMinutes,
-    minibusHours: Math.round(durationMinutes / 60),
+    minibusHours: billableMinibusHours(durationMinutes),
     minibusPerformance: performance,
     minibusLabel: match[4].trim(),
     key: `minibus|${start.time}`,
@@ -1193,14 +1202,18 @@ function getMinibusPerformance(order) {
   return order?.isMinibus ? minibusPay(Number(order.durationMinutes) || 0) : 0;
 }
 
-function minibusPay(minutes) {
-  return Math.round(Math.round(minutes / 60) * MINIBUS_PER_THREE_HOURS / 3 * 100) / 100;
+function billableMinibusHours(minutes) {
+  return Math.ceil((Number(minutes) || 0) / 60);
 }
 
-const billableMinibusMinutes = order => Math.round((Number(order.durationMinutes) || 0) / 60) * 60;
+function minibusPay(minutes) {
+  return Math.round(billableMinibusHours(minutes) * MINIBUS_PER_THREE_HOURS / 3 * 100) / 100;
+}
+
+const billableMinibusMinutes = order => billableMinibusHours(order.durationMinutes) * 60;
 
 function formatHoursFromMinutes(minutes) {
-  return `${Math.round(Number(minutes || 0) / 60)}小時`;
+  return `${billableMinibusHours(minutes)}小時`;
 }
 
 const minibusTime = order => order.time ? `${order.time}–${order.endTime}` : '未指定時段';
@@ -1454,7 +1467,8 @@ function buildCommandHelp() {
     '【補單】', '補04接／補12送／補0430送／0430補接', '11/7 22補：指定日期補單',
     '正式訂單補入同一時間與方向後，補單會自動被取代', '',
     '【桃小巴】', '1320-1520桃小巴', '11/8 0610-1410 桃小巴桃園區 一車',
-    '桃小巴2.8小時：也可直接登記時數。每筆時數四捨五入；每3小時業績2000元', '',
+    '桃小巴2.8小時：也可直接登記時數。每班時數無條件進位；每3小時業績2000元',
+    '在 LINE 收回原派班訊息，該班次及業績會一併取消', '',
     '【自客單】', '自客單／自客單 客收1000／自客單 結算價1000',
     '分開補金額時，請回覆原自客單，再輸入「客收1000」或「結算價1000」', '',
     '直接貼完整訂單不需要另外輸入指令。所有查詢與異動只作用於目前群組。',
