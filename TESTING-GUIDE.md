@@ -1,4 +1,4 @@
-# 機場接送與桃小巴 LINE Bot 2.4.1 融合版
+# 機場接送與桃小巴 LINE Bot 2.4.2 融合版
 
 這是將現有程式、全台行政區、批次異動功能、維護修正與測試整合後的乾淨部署版本。
 
@@ -39,7 +39,7 @@ Render 設定：
 ```json
 {
   "status": "ok",
-  "version": "2.4.1-fused",
+  "version": "2.4.2-fused",
   "lineConfigured": true,
   "databaseReady": true,
   "testMode": true,
@@ -108,7 +108,7 @@ npm test
 npm audit --omit=dev
 ```
 
-正確結果應為 234 項測試全部通過、0 項失敗。
+正確結果應為 236 項測試全部通過、0 項失敗；包含跨年預派加單、群組隔離、收回舊單與發哥單格式。
 
 ## 重要行為
 

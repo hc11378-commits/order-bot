@@ -66,10 +66,10 @@ async function withWebhook(collection, fn) {
   const server = bot.app.listen(0, '127.0.0.1');
   await new Promise(resolve => server.once('listening', resolve));
   let sequence = 0;
-  async function post(text, { groupId = 'operations-group', quotedMessageId } = {}) {
+  async function post(text, { groupId = 'operations-group', quotedMessageId, timestamp } = {}) {
     sequence++;
     const body = JSON.stringify({ events: [{
-      type: 'message', replyToken: `reply-${sequence}`, timestamp: Date.now() + sequence,
+      type: 'message', replyToken: `reply-${sequence}`, timestamp: timestamp ?? Date.now() + sequence,
       source: { type: 'group', groupId, userId: 'driver-one' },
       message: { type: 'text', id: `message-${sequence}`, text, ...(quotedMessageId ? { quotedMessageId } : {}) },
     }] });
@@ -87,6 +87,66 @@ async function withWebhook(collection, fn) {
     await new Promise(resolve => server.close(resolve));
   }
 }
+
+const fageOrder = [
+  '"5座接機(公司司機優先)', 'LINE：測試車隊-發哥單', '出發日期：1/3',
+  '乘車人數：2大2小', '行李數量：2大1中1小', '航班編號：JX821 14:35',
+  '上車地點：桃園機場 T1', '下車地點：新莊區公園路53號', '其他備註：',
+  '聯絡人：測試乘客', '電話：0900000000', '★客收 1100"',
+].join('\n');
+
+test('發哥單夾在 LINE 欄位時可辨識，成人與小孩合計，客收不重複入帳', async () => {
+  const order = bot.parseOrders(fageOrder)[0];
+  assert.equal(order.isFageOrder, true);
+  assert.equal(order.pax, 4);
+  assert.equal(order.time, '14:35');
+  assert.equal(order.price, null);
+  const stamp = Date.parse('2027-01-01T18:34:00+08:00');
+  await withWebhook(createCollection(), async ({ post, records }) => {
+    const summary = await post(fageOrder, { timestamp: stamp });
+    assert.match(summary, /14:35，接新北新莊，發哥單、客收1100，4人/);
+    assert.match(summary, /客收合計：1100\n業績合計：1100/);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].serviceYear, 2027);
+  });
+  assert.equal(bot.parseOrders(fageOrder.replace('★客收 1100', '結算價：1100'))[0].price, 1100);
+  assert.equal(bot.parseOrders(fageOrder.replace('★客收 1100', ''))[0].price, null);
+});
+
+test('跨年加單合併舊版誤存的同日預派單，排除去年舊單、收回單和其他群組', async () => {
+  const dec = Date.parse('2026-12-31T23:58:00+08:00');
+  const jan = Date.parse('2027-01-01T00:01:00+08:00');
+  assert.equal(bot.extractServiceYear('1/2', dec), 2027);
+  assert.equal(bot.extractServiceYear('1/2', jan), 2027);
+  assert.equal(bot.extractServiceYear('2026/1/2', dec), 2026);
+  const base = { groupId: 'cross-year', serviceYear: 2026, date: '1/2',
+    lastEventTimestamp: dec, price: 700, time: '08:00', type: '接', loc: '台北市中山區', pax: 1, remarks: [], cancelled: false };
+  const collection = createCollection([
+    { ...base, key: 'legacy-live', lineMessageId: 'original' },
+    { ...base, key: 'previous-year', price: 9000, lastEventTimestamp: Date.parse('2026-01-01') },
+    { ...base, key: 'explicit-year', price: 8000, explicitServiceYear: true },
+    { ...base, key: 'withdrawn', cancelled: true },
+    { ...base, key: 'collision' },
+    { ...base, key: 'collision', serviceYear: 2027, cancelled: true },
+    { ...base, key: 'another-group', groupId: 'separate', price: 6000 },
+  ]);
+  await withWebhook(collection, async ({ post, records }) => {
+    const text = ['經七接機-ni', '26KK221754179', '出發日期：1/2', '乘車人數：2',
+      '航班編號：CX472【17:35】', '上車地點：桃園機場 T1', '下車地點：台中市南屯區永春北路',
+      '結算價：1785'].join('\n');
+    const reply = await post(text, { groupId: 'cross-year', timestamp: jan });
+    assert.match(reply, /1\/2（更新）/);
+    assert.match(reply, /1。08:00.*700/);
+    assert.match(reply, /2。17:35，接台中南屯，2人，1785/);
+    assert.match(reply, /業績合計：2485/);
+    assert.doesNotMatch(reply, /3。/);
+    assert.equal(records.find(record => record.key === 'legacy-live').serviceYear, 2026);
+    assert.match(await bot.buildMonthlyReport('cross-year', 1, 2027), /業績總額：2485/);
+    assert.match(await bot.buildMonthlyReport('cross-year', 1, 2026), /業績總額：17000/);
+    await bot.handleLineUnsend('cross-year', 'original');
+    assert.match(await bot.buildRequestedSummary('cross-year', '2027/1/2'), /業績合計：1785/);
+  });
+});
 
 const formalOrder = [
   '送機', 'OPS123456', '出發日期:11/8', '乘車人數:2', '行李數量:2',
@@ -218,7 +278,7 @@ test('已有正式訂單時不再新增同時間同方向補單', async () => {
 test('桃小巴只寫入收到班次的群組，月結與Excel分開計算', async () => {
   const collection = createCollection();
   await withWebhook(collection, async ({ post, records }) => {
-    const summary = await post('11/8 0610-1410 桃小巴桃園區 一車');
+    const summary = await post('11/8 0610-1410 桃小巴桃園區 一車', { timestamp: Date.parse('2026-11-07T10:00:00+08:00') });
     assert.match(summary, /06:10–14:10/);
     assert.match(summary, /桃小巴時數合計：8小時/);
     assert.match(summary, /桃小巴業績合計：5333\.3/);

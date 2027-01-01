@@ -16,7 +16,7 @@ const TEST_MODE = process.env.TEST_MODE?.trim().toLowerCase() === 'true';
 const UNSEND_AUTO_PUSH = process.env.UNSEND_AUTO_PUSH?.trim().toLowerCase() !== 'false';
 const IS_TEST_RUNTIME = process.env.NODE_ENV === 'test';
 const BUSINESS_TIME_ZONE = 'Asia/Taipei';
-const BOT_VERSION = '2.4.1-fused';
+const BOT_VERSION = '2.4.2-fused';
 const PLACARD_SERVICE_FEE = 100;
 const MINIBUS_PER_THREE_HOURS = 2000;
 const { inferDistrict, refreshRoadIndex, indexedDistricts } = require('./road-index');
@@ -76,17 +76,12 @@ function getOrderStorageKey(order, messageId = '', index = 0) {
 
 // 無訂單編號時，優先用匿名顧客識別碼找出同一群組內的舊紀錄。
 // 這讓客服重貼同一張訂單時更新原紀錄，而不是因 LINE 訊息 ID 不同而多算一趟。
-async function resolveOrderStorageKey(groupId, date, order, messageId = '', index = 0) {
+async function resolveOrderStorageKey(groupId, date, order, messageId = '', index = 0, audit = {}) {
   const fallbackKey = getOrderStorageKey(order, messageId, index);
   if (order.orderId || !order.customerKey || !ordersCollection?.find) return fallbackKey;
   try {
-    const serviceYear = extractServiceYear(order.date);
-    const records = await ordersCollection.find({
-      groupId,
-      serviceYear,
-      date: normalizeDate(date),
-      cancelled: false,
-    }).sort({ updatedAt: -1 }).toArray();
+    const serviceYear = extractServiceYear(order.date, audit.eventTimestamp);
+    const records = await readServiceOrders(groupId, serviceYear, normalizeDate(date));
     const candidates = records.filter(record => !record.orderId && record.key);
     const exactIdentity = candidates.filter(record => record.customerKey === order.customerKey &&
       record.time === order.time && record.type === order.type && record.loc === order.loc);
@@ -127,7 +122,7 @@ async function saveOrderToMongo(groupId, date, key, order, audit = {}) {
   try {
     const canonicalDate = normalizeDate(date);
     if (!canonicalDate) throw new Error(`無效的服務日期：${date}`);
-    const serviceYear = extractServiceYear(order.date);
+    const serviceYear = extractServiceYear(order.date, audit.eventTimestamp);
     const messageId = String(audit.messageId || order.lineMessageId || '');
     let supersededMessageIds = [];
     if (typeof ordersCollection.findOne === 'function') {
@@ -136,6 +131,12 @@ async function saveOrderToMongo(groupId, date, key, order, audit = {}) {
         groupId, lineMessageId: messageId, cancelled: true, preventReactivation: true,
       })) return 'suppressed';
       const existing = await ordersCollection.findOne({ groupId, key, serviceYear, date: canonicalDate });
+      if (!existing && messageId && canonicalDate.startsWith('1/')) {
+        const previous = await ordersCollection.findOne({
+          groupId, key, serviceYear: serviceYear - 1, date: canonicalDate, lineMessageId: messageId, cancelled: true,
+        });
+        if (isLegacyJanuaryOrder(previous, serviceYear)) return 'suppressed';
+      }
       const suppression = await ordersCollection.findOne({ groupId, key,
         ...(order.isMinibus ? { serviceYear, date: canonicalDate } : {}),
         cancelled: true, preventReactivation: true });
@@ -159,6 +160,7 @@ async function saveOrderToMongo(groupId, date, key, order, audit = {}) {
         groupId,
         date: canonicalDate,
         serviceYear,
+        explicitServiceYear: /^\d{4}[-/]/.test(String(order.date)),
         key,
         ...(audit.senderId ? { senderKey: anonymizeId(audit.senderId) } : {}),
         ...(audit.conversationType ? { conversationType: audit.conversationType } : {}),
@@ -197,18 +199,19 @@ async function saveOrderToMongo(groupId, date, key, order, audit = {}) {
 }
 
 // 正式訂單補進來後，移除同日、同時間、同接送方向的補單占位，避免簡表重複。
-async function clearMatchingPlaceholder(groupId, date, order) {
+async function clearMatchingPlaceholder(groupId, date, order, serviceYear = extractServiceYear(order?.date)) {
   if (!ordersCollection || !groupId || !date || !order?.time || !order?.type) return true;
   const canonicalDate = normalizeDate(date);
   const memoryOrders = getDateOrders(groupId, canonicalDate) || {};
   try {
     const matchingKeys = new Set(Object.entries(memoryOrders)
-      .filter(([, candidate]) => placeholderMatchesOrder(candidate, order))
+      .filter(([, candidate]) => candidate?.serviceYear === serviceYear && placeholderMatchesOrder(candidate, order))
       .map(([key]) => key));
     if (typeof ordersCollection.find === 'function') {
       const candidates = await ordersCollection.find({
         groupId,
         date: canonicalDate,
+        serviceYear,
         cancelled: false,
       }).toArray();
       candidates.filter(candidate => placeholderMatchesOrder(candidate, order) && candidate.key)
@@ -218,6 +221,7 @@ async function clearMatchingPlaceholder(groupId, date, order) {
       const result = await ordersCollection.updateMany({
         groupId,
         date: canonicalDate,
+        serviceYear,
         key,
         cancelled: false,
       }, { $set: {
@@ -332,12 +336,7 @@ async function refreshDateOrdersFromMongo(groupId, date, serviceYear = getBusine
   const current = getDateOrders(groupId, date, true);
   if (!ordersCollection) return current;
   try {
-    const records = dedupeOrderRecords(await ordersCollection.find({
-      groupId,
-      serviceYear,
-      date,
-      cancelled: false,
-    }).sort({ updatedAt: 1 }).toArray());
+    const records = await readServiceOrders(groupId, serviceYear, date);
 
     const refreshed = {};
     for (const record of records) {
@@ -420,12 +419,15 @@ async function notifyLineUnsend(groupId, messageId) {
   const pending = await ordersCollection.find(filter).toArray();
   const scopes = new Map();
   for (const record of pending) {
-    const year = record.serviceYear || getBusinessDateParts().year;
+    const storedYear = record.serviceYear || getBusinessDateParts().year;
+    const year = record.date?.startsWith('1/') && isLegacyJanuaryOrder(record, storedYear + 1) ? storedYear + 1 : storedYear;
     const date = normalizeDate(`${year}/${record.date}`);
     if (!date) throw new Error('收回通知的服務日期無效');
-    scopes.set(`${year}/${date}`, { year, date });
+    const scope = year + '/' + date;
+    if (!scopes.has(scope)) scopes.set(scope, { year, date, storedYears: new Set() });
+    scopes.get(scope).storedYears.add(record.serviceYear);
   }
-  for (const [scope, { year, date }] of scopes) {
+  for (const [scope, { year, date, storedYears }] of scopes) {
     const orders = await refreshDateOrdersFromMongo(groupId, date, year, true);
     const label = year === getBusinessDateParts().year ? date : scope;
     const summary = buildSummary(groupId, label, orders, { forceUpdated: true }) || `${label}（更新）\n目前無有效訂單\n結算價合計：0\n客收合計：0\n業績合計：0`;
@@ -437,9 +439,11 @@ async function notifyLineUnsend(groupId, messageId) {
       // 只有 LINE 明確表示同一 retry key 已接受時，才視為先前已成功。
       if (!(err.response?.status === 409 && err.response?.headers?.['x-line-accepted-request-id'])) throw err;
     }
-    await ordersCollection.updateMany({ ...filter, serviceYear: year, date },
-      { $set: { unsendNotificationPending: false, unsendNotifiedAt: new Date() } });
-    const timerKey = groupId + '|' + date;
+    for (const storedYear of storedYears) {
+      await ordersCollection.updateMany({ ...filter, serviceYear: storedYear, date },
+        { $set: { unsendNotificationPending: false, unsendNotifiedAt: new Date() } });
+    }
+    const timerKey = groupId + '|' + year + '/' + date;
     if (pendingTimers[timerKey]) { clearTimeout(pendingTimers[timerKey]); delete pendingTimers[timerKey]; }
   }
 }
@@ -766,7 +770,7 @@ function extractOrderId(block) {
 }
 
 function extractTime(block) {
-  let m = block.match(/出發日期[：:]\s*[\d/]+\s+(\d{1,2}:\d{2})/);
+  let m = block.normalize('NFKC').match(/出發日期[ \t]*:[ \t]*[\d/-]+[ \t]+(\d{1,2}:\d{2})(?!\d)/);
   if (m) return m[1];
   m = block.match(/【(\d{1,2}:\d{2})】/);
   if (m) return m[1];
@@ -776,7 +780,7 @@ function extractTime(block) {
 }
 
 function extractDate(block) {
-  const m = block.match(/出發日期[：:]\s*([\d/]+)/);
+  const m = block.normalize('NFKC').match(/出發日期[ \t]*:[ \t]*(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}\/\d{1,2})(?![\d/-])/);
   return m ? m[1] : null;
 }
 
@@ -1012,10 +1016,13 @@ function parseTableOrder(text) {
 function extractTimeV2(block) {
   // 先試原本邏輯
   const t1 = extractTime(block);
-  if (t1) return t1;
+  if (t1) return parseClockValue(t1)?.time || null;
   // 【CX565】18:15 這種格式：時間在】後面
   const m = block.match(/【[^】]+】\s*(\d{1,2}:\d{2})/);
-  if (m) return m[1];
+  if (m) return parseClockValue(m[1])?.time || null;
+  const flightLine = block.match(/^\s*航班(?:編號|號碼)?\s*[：:][ \t]*([^\r\n]*)/m)?.[1] || '';
+  const plain = flightLine.normalize('NFKC').match(/\b[A-Z]{1,3}\s*\d{1,5}[A-Z]?[ \t]+(\d{1,2}:\d{2})(?!\d)/i);
+  if (plain) return parseClockValue(plain[1])?.time || null;
   return null;
 }
 
@@ -1053,16 +1060,19 @@ function parseOrders(text) {
     const key = orderId || `${time}|${price}|${blockIndex}`;
     if (seen.has(key)) return;
     seen.add(key);
-    const paxM = b.match(/乘車人數[：:]\s*(\d+(?:\s*[-~～〜]\s*\d+)?)/);
+    const paxLine = b.match(/乘車人數[：:][ \t]*([^\r\n]*)/)?.[1]?.normalize('NFKC') || '';
+    const mixedPax = paxLine.match(/^\s*(\d+)\s*大(?:人)?\s*[+、,]?\s*(\d+)\s*小(?:孩|人)?/);
+    const paxM = paxLine.match(/^\s*(\d+(?:\s*[-~～〜]\s*\d+)?)/);
     const paxRaw = paxM ? paxM[1].replace(/[~～〜]/g, '-').replace(/\s/g, '') : '1';
-    const pax = paxRaw.includes('-') ? paxRaw : parseInt(paxRaw);
+    const pax = mixedPax ? Number(mixedPax[1]) + Number(mixedPax[2]) : paxRaw.includes('-') ? paxRaw : parseInt(paxRaw);
     const type = extractType(b);
     const loc  = extractLocation(b, type);
     const remarks = detectRemarks(b);
     const date = extractDate(b);
     const customerKey = extractCustomerKey(b, date, type);
     results.push(applyDerivedOrderFlags({ orderId, time, pax, price, loc, type, remarks, date, customerKey,
-      ...(/自客單/.test(b) ? { isSelfCustomer: true } : {}) }, b));
+      ...(/自客單/.test(b) ? { isSelfCustomer: true } : {}),
+      ...(/發哥單/.test(b) ? { isFageOrder: true } : {}) }, b));
   });
   return results;
 }
@@ -1229,7 +1239,7 @@ function getSummaryLineRemarks(order) {
   const customerRemarks = (order?.remarks || []).filter(remark => /^客收\s*[\d,]+(?:\.\d+)?$/.test(String(remark)));
   const operational = getOperationalRemarks(order).map(remark =>
     remark === '舉牌' && isPlacardSelfPickup(order) ? '舉牌*' : remark);
-  return [...new Set([...operational, ...customerRemarks])];
+  return [...new Set([...operational, ...(order?.isFageOrder ? ['發哥單'] : []), ...customerRemarks])];
 }
 
 function buildSummary(groupId, date, orders, options = {}) {
@@ -1416,12 +1426,12 @@ async function findOrderDate(groupId, orderId) {
 }
 
 // 5分鐘後發簡表
-function scheduleFlush(groupId, date) {
-  const key = groupId + '|' + date;
+function scheduleFlush(groupId, date, serviceYear = getBusinessDateParts().year) {
+  const key = groupId + '|' + serviceYear + '/' + date;
   if (pendingTimers[key]) clearTimeout(pendingTimers[key]);
   pendingTimers[key] = setTimeout(async () => {
     delete pendingTimers[key];
-    const orders = await refreshDateOrdersFromMongo(groupId, date);
+    const orders = await refreshDateOrdersFromMongo(groupId, date, serviceYear, true).catch(() => null);
     if (!orders) return;
     const summary = buildSummary(groupId, date, orders) || `${date}（更新）\n目前無有效訂單\n結算價合計：0\n客收合計：0\n業績合計：0`;
     try {
@@ -1434,14 +1444,14 @@ function scheduleFlush(groupId, date) {
 
 // 測試模式使用 replyToken 即時回覆，不消耗 LINE 每月 Push 訊息額度。
 // 正式模式則維持原本的 5 分鐘彙整後 Push。
-async function sendOrScheduleSummary(replyToken, groupId, date) {
+async function sendOrScheduleSummary(replyToken, groupId, date, serviceYear = getBusinessDateParts().year) {
   if (!TEST_MODE) {
-    scheduleFlush(groupId, date);
+    scheduleFlush(groupId, date, serviceYear);
     return;
   }
 
-  const orders = await refreshDateOrdersFromMongo(groupId, date);
-  if (!orders) return;
+  const orders = await refreshDateOrdersFromMongo(groupId, date, serviceYear, true).catch(() => null);
+  if (!orders) return replyMessage(replyToken, '訂單已儲存，但完整簡表暫時無法讀取，請稍後重新查詢簡表。');
   const summary = buildSummary(groupId, date, orders) || `${date}（更新）\n目前無有效訂單\n結算價合計：0\n客收合計：0\n業績合計：0`;
   await replyMessage(replyToken, summary);
 }
@@ -1765,7 +1775,7 @@ app.post('/webhook', async (req, res) => {
       getDateOrders(sourceId, date, true)[minibus.key] = order;
       lastActiveDate[sourceId] = date;
       setChanged(sourceId, date);
-      await sendOrScheduleSummary(event.replyToken, sourceId, date);
+      await sendOrScheduleSummary(event.replyToken, sourceId, date, extractServiceYear(order.date, auditContext.eventTimestamp));
       continue;
     }
 
@@ -1882,7 +1892,7 @@ app.post('/webhook', async (req, res) => {
       for (const [orderIndex, o] of newOrders.entries()) {
         const date = normalizeDate(o.date);
         o.lineMessageId = String(event.message.id);
-        const key = await resolveOrderStorageKey(sourceId, date, o, event.message.id, orderIndex);
+        const key = await resolveOrderStorageKey(sourceId, date, o, event.message.id, orderIndex, auditContext);
         const saved = await saveOrderToMongo(sourceId, date, key, o, auditContext);
         if (saved === 'suppressed') suppressedOrders.push(key);
         else if (!saved) writeFailed = true;
@@ -1900,7 +1910,7 @@ app.post('/webhook', async (req, res) => {
       }
       for (const { o, date, key } of stagedOrders) {
         getDateOrders(sourceId, date, true)[key] = o;
-        await clearMatchingPlaceholder(sourceId, date, o);
+        await clearMatchingPlaceholder(sourceId, date, o, extractServiceYear(o.date, auditContext.eventTimestamp));
         setChanged(sourceId, date);
       }
       const replacementKeys = new Set(stagedOrders.map(item => `${item.date}|${item.key}`));
@@ -1911,7 +1921,7 @@ app.post('/webhook', async (req, res) => {
         await blockOrderReactivation(sourceId, found.key, '改派原單', auditContext);
       }
       const date = normalizeDate(newOrders[0]?.date);
-      await sendOrScheduleSummary(event.replyToken, sourceId, date);
+      await sendOrScheduleSummary(event.replyToken, sourceId, date, extractServiceYear(newOrders[0]?.date, auditContext.eventTimestamp));
       continue;
     }
 
@@ -1984,6 +1994,7 @@ app.post('/webhook', async (req, res) => {
     const selfCustomer = isSelfCustomerMessage(text)
       ? parseSelfCustomer(text, auditContext.eventTimestamp ? new Date(auditContext.eventTimestamp) : new Date()) : null;
     const looksLikeOrder = selfCustomer ||
+      (/發哥單/.test(text) && /出發日期/.test(text) && /上車地點|下車地點/.test(text)) ||
       (coreOrderFieldCount >= 4 && /出發日期|上車地點|下車地點/.test(text)) || // 一般訂單、無標題自客單、格式不完整的疑似訂單
       (text.match(/用車日期/) && text.match(/搭車地區/)) ||  // 外車格式二
       (text.match(/時間[：:]/) && text.match(/貴賓[：:]/)) || // 外車格式三
@@ -2002,7 +2013,7 @@ app.post('/webhook', async (req, res) => {
         const date = normalizeDate(o.date);
         lastActiveDate[sourceId] = date; // 記錄最近使用的日期
         o.lineMessageId = String(event.message.id);
-        const key = await resolveOrderStorageKey(sourceId, date, o, event.message.id, orderIndex);
+        const key = await resolveOrderStorageKey(sourceId, date, o, event.message.id, orderIndex, auditContext);
         const saved = await saveOrderToMongo(sourceId, date, key, o, auditContext);
         if (saved === 'suppressed') suppressedOrders.push(key);
         else if (!saved) writeFailed = true;
@@ -2022,10 +2033,14 @@ app.post('/webhook', async (req, res) => {
       for (const { o, date, key } of stagedOrders) {
         const orders = getDateOrders(sourceId, date, true);
         orders[key] = o;
-        await clearMatchingPlaceholder(sourceId, date, o);
+        await clearMatchingPlaceholder(sourceId, date, o, extractServiceYear(o.date, auditContext.eventTimestamp));
       }
-      const date = normalizeDate(newOrders[0]?.date);
-      if (newOrders.length) await sendOrScheduleSummary(event.replyToken, sourceId, date);
+      const first = stagedOrders[0];
+      if (first) {
+        const year = extractServiceYear(first.o.date, auditContext.eventTimestamp);
+        setChanged(sourceId, first.date);
+        await sendOrScheduleSummary(event.replyToken, sourceId, first.date, year);
+      }
     }
     } finally {
       releaseSourceQueue();
@@ -2060,12 +2075,44 @@ function getTodayStr(date = new Date()) {
   return `${now.month}/${now.day}`;
 }
 
-function extractServiceYear(dateStr) {
+function extractServiceYear(dateStr, eventTimestamp) {
   if (dateStr) {
     const fullDate = String(dateStr).match(/(\d{4})[-\/]\d{1,2}[-\/]\d{1,2}/);
     if (fullDate) return Number(fullDate[1]);
   }
-  return getBusinessDateParts().year;
+  const now = getBusinessDateParts(eventTimestamp ? new Date(eventTimestamp) : new Date());
+  const shortDate = String(dateStr || '').match(/^(\d{1,2})\/(\d{1,2})$/);
+  // 十二月預派一月服務時，沿用原始 LINE 事件的台灣時間，重送也不會改年份。
+  if (now.month === 12 && Number(shortDate?.[1]) === 1) return now.year + 1;
+  return now.year;
+}
+
+function isLegacyJanuaryOrder(record, year) {
+  if (!record || record.explicitServiceYear != null || record.serviceYear !== year - 1) return false;
+  const stamp = record.lastEventTimestamp || record.createdAt;
+  const time = stamp && new Date(stamp);
+  if (!time || !Number.isFinite(time.getTime())) return false;
+  const dispatch = getBusinessDateParts(time);
+  return dispatch.year === year - 1 && dispatch.month === 12;
+}
+
+// 舊版曾以發訊當年儲存次年一月單。只納入有前一年十二月派單時間證據的紀錄，
+// 不改正式資料；同 key 已有正確年份的紀錄（即使已取消）時，以正式紀錄為準。
+async function readServiceOrders(groupId, year, date) {
+  const filter = { groupId, date, serviceYear: year };
+  const records = (await ordersCollection.find({ ...filter, cancelled: false }).toArray())
+    .filter(record => !(String(record.date).startsWith('1/') && isLegacyJanuaryOrder(record, year + 1)));
+  const isJanuary = typeof date === 'string' ? date.startsWith('1/') : date.$regex.test('1/1');
+  if (!isJanuary) return dedupeOrderRecords(records);
+  const older = await ordersCollection.find({ ...filter, serviceYear: year - 1, cancelled: false }).toArray();
+  const legacy = older.filter(record => isLegacyJanuaryOrder(record, year));
+  if (!legacy.length) return dedupeOrderRecords(records);
+  const current = await ordersCollection.find(filter).toArray();
+  const identity = order => order.key || order.orderId || order.lineMessageId;
+  const occupied = new Set(current.filter(identity).map(order => order.date + '|' + identity(order)));
+  return dedupeOrderRecords([...records, ...legacy
+    .filter(order => !identity(order) || !occupied.has(order.date + '|' + identity(order)))
+    .map(order => ({ ...order, serviceYear: year }))]);
 }
 
 // 統一日期格式為 M/D（處理 2026-06-27、2026/07/23、7/21 等格式）
@@ -2136,7 +2183,7 @@ async function resolveGroupServiceDate(groupId, requestedDate = null, now = new 
   const explicitYear = requestedDate && /^\d{4}[\/-]/.test(String(requestedDate))
     ? extractServiceYear(requestedDate) : null;
   let date = requestedDate ? normalizeDate(requestedDate) : normalizeDate(lastActiveDate[groupId]);
-  let serviceYear = explicitYear || businessNow.year;
+  let serviceYear = explicitYear || extractServiceYear(date, now.getTime());
   if (requestedDate && !date) return null;
 
   if (ordersCollection) {
@@ -2147,7 +2194,10 @@ async function resolveGroupServiceDate(groupId, requestedDate = null, now = new 
       const latest = await ordersCollection.find(filter).sort({ serviceYear: -1, updatedAt: -1 }).limit(1).toArray();
       if (latest[0]) {
         date = normalizeDate(latest[0].date) || date;
-        serviceYear = Number(latest[0].serviceYear) || serviceYear;
+        if (!explicitYear && !requestedDate) {
+          const storedYear = Number(latest[0].serviceYear) || serviceYear;
+          serviceYear = date?.startsWith('1/') && isLegacyJanuaryOrder(latest[0], storedYear + 1) ? storedYear + 1 : storedYear;
+        }
       }
     } catch (err) {
       console.error('簡表服務日查詢失敗:', err.message);
@@ -2162,7 +2212,8 @@ async function buildRequestedSummary(groupId, requestedDate = null, now = new Da
   if (!resolved) {
     return `簡表停止：「${requestedDate}」不是有效日期。\n請使用例如「簡表 9/10」。`;
   }
-  const orders = await refreshDateOrdersFromMongo(groupId, resolved.date, resolved.serviceYear);
+  const orders = await refreshDateOrdersFromMongo(groupId, resolved.date, resolved.serviceYear, true).catch(() => null);
+  if (!orders) return '完整簡表暫時無法讀取，請稍後再查詢。';
   return buildSummary(groupId, resolved.date, orders || {}, { forceUpdated: true }) ||
     `${resolved.date}（更新）\n目前無有效訂單\n結算價合計：0\n客收合計：0\n業績合計：0`;
 }
@@ -2175,8 +2226,7 @@ async function buildGroupDiagnostic(groupId, auditContext = {}, now = new Date()
   let date = requestedDate
     ? normalizeDate(requestedDate)
     : (lastActiveDate[groupId] ? normalizeDate(lastActiveDate[groupId]) : null);
-  let serviceYear = requestedDate && /^\d{4}[\/-]/.test(String(requestedDate))
-    ? extractServiceYear(requestedDate) : businessNow.year;
+  let serviceYear = extractServiceYear(requestedDate || date, now.getTime());
   const groupCode = anonymizeId(groupId);
   const senderCode = anonymizeId(auditContext.senderId);
 
@@ -2191,7 +2241,8 @@ async function buildGroupDiagnostic(groupId, auditContext = {}, now = new Date()
         .sort({ updatedAt: -1 }).limit(1).toArray();
       if (latest[0]) {
         date = normalizeDate(latest[0].date);
-        serviceYear = Number(latest[0].serviceYear) || businessNow.year;
+        const storedYear = Number(latest[0].serviceYear) || businessNow.year;
+        serviceYear = date?.startsWith('1/') && isLegacyJanuaryOrder(latest[0], storedYear + 1) ? storedYear + 1 : storedYear;
       }
     } catch (err) {
       console.error('群組最近服務日查詢失敗:', err.message);
@@ -2217,12 +2268,7 @@ async function buildGroupDiagnostic(groupId, auditContext = {}, now = new Date()
   }
 
   try {
-    const records = dedupeOrderRecords(await ordersCollection.find({
-      groupId,
-      serviceYear,
-      date,
-      cancelled: false,
-    }).sort({ time: 1, updatedAt: 1 }).toArray());
+    const records = await readServiceOrders(groupId, serviceYear, date);
     const reportableOrders = records.filter(record => !record.isPlaceholder && !record.isShuttle);
     const minibusOrders = reportableOrders.filter(record => record.isMinibus);
     const activeOrders = reportableOrders.filter(record => !record.isMinibus);
@@ -2323,7 +2369,7 @@ async function repairLegacySeptember11(groupId, auditContext = {}) {
 
     // 可安全重複輸入：完成後只回報結果，不再寫入第二次。
     if (existingRepair.length === 1 && activeTargets.length === 0) {
-      const report = await buildGroupDiagnostic(groupId, auditContext, new Date(), date);
+      const report = await buildGroupDiagnostic(groupId, auditContext, new Date(), serviceYear + '/' + date);
       return `9/11 舊資料已修復，沒有重複修改。\n\n${report}`;
     }
 
@@ -2415,7 +2461,7 @@ async function repairLegacySeptember11(groupId, auditContext = {}) {
 
     // 清除本機舊快取，確保接著產生的診斷一定重新反映 MongoDB。
     if (dailyOrders[groupId]) delete dailyOrders[groupId][date];
-    const report = await buildGroupDiagnostic(groupId, auditContext, new Date(), date);
+    const report = await buildGroupDiagnostic(groupId, auditContext, new Date(), serviceYear + '/' + date);
     return `9/11 舊資料修復完成 ✅\n已排除：04:50，新北市中和區送，978\n已補入：04:20，新北市中和區送，客收900\n\n${report}`;
   } catch (err) {
     console.error('9/11 舊資料修復失敗:', err.message);
@@ -2571,8 +2617,8 @@ async function repairConfirmedLegacyData(groupId, auditContext = {}) {
       delete dailyOrders[groupId]['9/11'];
     }
     const [report9, report11] = await Promise.all([
-      buildGroupDiagnostic(groupId, auditContext, new Date(), '9/9'),
-      buildGroupDiagnostic(groupId, auditContext, new Date(), '9/11'),
+      buildGroupDiagnostic(groupId, auditContext, new Date(), '2026/9/9'),
+      buildGroupDiagnostic(groupId, auditContext, new Date(), '2026/9/11'),
     ]);
     const status = operations.length ? '已確認舊資料修復完成 ✅' : '已確認舊資料先前已修復，沒有重複修改。';
     return [status, '', '【9/9 驗證】', report9, '', '【9/11 驗證】', report11].join('\n');
@@ -2718,12 +2764,7 @@ async function buildMonthlyReport(groupId, month, year = getBusinessDateParts().
 
   let records;
   try {
-    records = dedupeOrderRecords(await ordersCollection.find({
-      groupId,
-      serviceYear: year,
-      cancelled: false,
-      date: { $regex: datePattern },
-    }).toArray());
+    records = await readServiceOrders(groupId, year, { $regex: datePattern });
   } catch (err) {
     console.error('月結查詢失敗:', err.message);
     return '月結查詢時發生錯誤，請稍後再試。';
@@ -2851,12 +2892,7 @@ function compareServiceDate(a, b) {
 async function loadMonthlyActiveOrders(groupId, month, year) {
   if (!ordersCollection) return null;
   const datePattern = new RegExp(`^${month}/\\d{1,2}$`);
-  const records = dedupeOrderRecords(await ordersCollection.find({
-    groupId,
-    serviceYear: year,
-    cancelled: false,
-    date: { $regex: datePattern },
-  }).toArray());
+  const records = await readServiceOrders(groupId, year, { $regex: datePattern });
   return records.filter(record => !record.isPlaceholder && !record.isShuttle).sort(compareServiceDate);
 }
 

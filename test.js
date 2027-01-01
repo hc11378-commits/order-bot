@@ -288,7 +288,7 @@ test('跨年度月結指令可指定年份、月份與 Excel', () => {
 
 test('內建指令說明涵蓋簡表、診斷、月結 Excel 與訂單異動', () => {
   const help = bot.buildCommandHelp();
-  assert.match(help, /版本 2\.4\.1-fused/);
+  assert.match(help, /版本 2\.4\.2-fused/);
   assert.match(help, /簡表 10\/27/);
   assert.match(help, /群組診斷/);
   assert.match(help, /月結 Excel/);
@@ -1210,7 +1210,7 @@ test('重啟後只補貼 CUG338169 一次，Bot 即從 MongoDB 同步完整九�
     '', '姓名:測試司機', '電話:0900000000', '車號:TEST-0001', '車型:Toyota Rav4(白色',
   ].join('\n');
   const body = JSON.stringify({ events: [{
-    type: 'message', replyToken: 'missing-order-reply',
+    type: 'message', replyToken: 'missing-order-reply', timestamp: Date.parse('2026-09-08T12:00:00+08:00'),
     source: { type: 'group', groupId, userId: 'dispatcher-user' },
     message: { type: 'text', id: 'missing-order-message', text: orderText },
   }] });
@@ -1284,7 +1284,7 @@ test('重啟後只補貼發哥單一次，Bot 即回覆完整八趟、已確認5
     '司機姓名：測試司機', '電話：0900000000', '車型：KIA Carnival (白色)', '車號：TEST-0002.',
   ].join('\n');
   const body = JSON.stringify({ events: [{
-    type: 'message', replyToken: 'collection-reply',
+    type: 'message', replyToken: 'collection-reply', timestamp: Date.parse('2026-09-08T12:00:00+08:00'),
     source: { type: 'group', groupId, userId: 'dispatcher-user' },
     message: { type: 'text', id: 'customer-collection-message', text: orderText },
   }] });
@@ -2020,7 +2020,7 @@ test('LINE 月結 Excel 指令產生可點擊下載連結，端點回傳有效�
   const body = JSON.stringify({ events: [{
     type: 'message', replyToken: 'excel-reply',
     source: { type: 'group', groupId: 'download-group', userId: 'accountant' },
-    message: { type: 'text', id: 'excel-message', text: '月結 9月 Excel' },
+    message: { type: 'text', id: 'excel-message', text: '月結 2026/9 Excel' },
   }] });
   const signature = crypto.createHmac('sha256', process.env.LINE_CHANNEL_SECRET)
     .update(Buffer.from(body)).digest('base64');
